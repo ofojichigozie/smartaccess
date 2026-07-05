@@ -10,12 +10,15 @@
  * PIN format: exactly 6 digits composed of '0' and '1' (e.g. 001100, 110101).
  *
  * Flow:
- *   1. User presses [0] / [1] to build a 6-digit binary PIN.
+ *   1. User presses [0] / [1] to build a 6-digit PIN.
  *   2. Tap [ENTER] to submit. Long-press [ENTER] to clear and start over.
  *   3. PIN verified against backend API (online) or OFFLINE_PIN (no WiFi).
  *   4. On success: motor ejects DVD tray (door opens).
  *   5. After DOOR_AUTO_CLOSE_DELAY_MS: motor retracts tray (door closes)
  *      and backend is notified.
+ *
+ * While the door is closed, the firmware polls the backend every
+ * STATE_POLL_INTERVAL_MS to detect opens triggered from the web app.
  *
  * Closing is fully automatic — no PIN required.
  */
@@ -49,10 +52,10 @@ struct ButtonState {
   unsigned long pressStartMs;
 };
 
-ButtonState button0State      = {};
-ButtonState button1State      = {};
-ButtonState enterButtonState  = {};
-bool enterLongPressHandled    = false;
+ButtonState button0State     = {};
+ButtonState button1State     = {};
+ButtonState enterButtonState = {};
+bool enterLongPressHandled   = false;
 
 // ─────────────────────────────────────────────
 //  Motor control
@@ -62,16 +65,15 @@ unsigned long motorStartedMs = 0;
 bool motorIsClosing          = false;
 
 // ─────────────────────────────────────────────
-//  Auto-close timer
+//  Timers
 // ─────────────────────────────────────────────
-bool autoClosePending          = false;
-unsigned long autoCloseStartMs = 0;
+bool autoClosePending           = false;
+unsigned long autoCloseStartMs  = 0;
 
-// ─────────────────────────────────────────────
-//  LCD message timer
-// ─────────────────────────────────────────────
 bool lcdTemporaryMessageActive  = false;
 unsigned long lcdMessageStartMs = 0;
+
+unsigned long lastStatePollMs   = 0;
 
 // ─────────────────────────────────────────────
 //  API result
@@ -86,6 +88,11 @@ LiquidCrystal_I2C lcd(LCD_I2C_ADDRESS, LCD_COLUMNS, LCD_ROWS);
 // ─────────────────────────────────────────────
 //  LCD helpers
 // ─────────────────────────────────────────────
+
+// Prints up to two lines on the LCD.
+// Pass temporary = true for status messages that auto-expire after
+// LCD_MESSAGE_DURATION_MS, after which the idle screen or PIN entry
+// is restored automatically by updateLcdMessage().
 void lcdPrint(const char* line1, const char* line2 = "", bool temporary = false) {
   lcd.clear();
   lcd.setCursor(0, 0);
@@ -99,18 +106,14 @@ void lcdPrint(const char* line1, const char* line2 = "", bool temporary = false)
   }
 }
 
-// Shows entered digits as actual 0/1 characters so the user can see what
-// they have typed. The last column shows remaining slots as underscores.
+// Shows the PIN entry screen.
+// Typed digits appear as-is; empty slots show as underscores.
 void lcdShowPinEntry() {
   lcd.clear();
   lcd.setCursor(0, 0);
   lcd.print("PIN: ");
   for (uint8_t i = 0; i < PIN_LENGTH; i++) {
-    if (i < enteredPinLength) {
-      lcd.print(enteredPin[i]);   // show typed digit
-    } else {
-      lcd.print('_');             // show empty slot
-    }
+    lcd.print(i < enteredPinLength ? enteredPin[i] : '_');
   }
   lcd.setCursor(0, 1);
   lcd.print("ENTER to confirm");
@@ -172,42 +175,50 @@ void connectToWifi() {
 // ─────────────────────────────────────────────
 //  API communication
 // ─────────────────────────────────────────────
-ApiResult sendOpenRequestToApi(const char* pin) {
+
+// Shared HTTPS POST helper. Returns the HTTP status code, or -1 on
+// connection failure. Caller is responsible for building the full endpoint.
+int sendHttpPost(const String& endpoint, const String& jsonBody) {
   WiFiClientSecure secureClient;
   secureClient.setInsecure();
   secureClient.setTimeout(API_TIMEOUT_MS / 1000);
 
   HTTPClient http;
-  String endpoint = String(API_BASE_URL) + "/api/door/hardware/open";
-
-  if (!http.begin(secureClient, endpoint)) {
-    return ApiResult::ERROR;
-  }
+  if (!http.begin(secureClient, endpoint)) return -1;
 
   http.addHeader("Content-Type", "application/json");
   http.addHeader("x-api-key", API_KEY);
   http.setTimeout(API_TIMEOUT_MS);
 
+  int statusCode = http.POST(jsonBody);
+  http.end();
+  return statusCode;
+}
+
+ApiResult sendOpenRequestToApi(const char* pin) {
   JsonDocument requestBody;
   requestBody["pin"] = pin;
+  String jsonBody;
+  serializeJson(requestBody, jsonBody);
 
-  String requestBodyString;
-  serializeJson(requestBody, requestBodyString);
+  String endpoint = String("https://") + API_BASE_URL + "/api/door/hardware/open";
+  int statusCode  = sendHttpPost(endpoint, jsonBody);
 
-  int httpStatusCode = http.POST(requestBodyString);
-  ApiResult result   = ApiResult::ERROR;
-
-  if (httpStatusCode == 200) {
-    result = ApiResult::GRANTED;
-  } else if (httpStatusCode == 401) {
-    result = ApiResult::DENIED;
-  }
-
-  http.end();
-  return result;
+  if (statusCode == 200) return ApiResult::GRANTED;
+  if (statusCode == 401) return ApiResult::DENIED;
+  return ApiResult::ERROR;
 }
 
 void notifyApiDoorClosed() {
+  if (!isWifiConnected()) return;
+  String endpoint = String("https://") + API_BASE_URL + "/api/door/hardware/closed";
+  sendHttpPost(endpoint, "{}");
+}
+
+// Polls the backend for current door state.
+// If the backend reports the door is open but firmware thinks it is closed,
+// a remote open (e.g. from the web app) has occurred — trigger the open sequence.
+void fetchDoorStateFromApi() {
   if (!isWifiConnected()) return;
 
   WiFiClientSecure secureClient;
@@ -215,15 +226,25 @@ void notifyApiDoorClosed() {
   secureClient.setTimeout(API_TIMEOUT_MS / 1000);
 
   HTTPClient http;
-  String endpoint = String(API_BASE_URL) + "/api/door/hardware/closed";
+  String endpoint = String("https://") + API_BASE_URL + "/api/door/hardware/state";
 
   if (!http.begin(secureClient, endpoint)) return;
 
-  http.addHeader("Content-Type", "application/json");
   http.addHeader("x-api-key", API_KEY);
   http.setTimeout(API_TIMEOUT_MS);
 
-  http.POST("{}");
+  int statusCode = http.GET();
+
+  if (statusCode == 200) {
+    String responseBody = http.getString();
+    JsonDocument responseJson;
+    DeserializationError error = deserializeJson(responseJson, responseBody);
+
+    if (!error && responseJson["data"]["state"]["isOpen"].as<bool>()) {
+      triggerDoorOpen();
+    }
+  }
+
   http.end();
 }
 
@@ -236,7 +257,9 @@ void clearPinBuffer() {
 }
 
 void appendDigitToPin(char digit) {
+  if (currentDoorState != DoorState::CLOSED) return;
   if (enteredPinLength >= PIN_LENGTH) return;
+
   enteredPin[enteredPinLength] = digit;
   enteredPinLength++;
   enteredPin[enteredPinLength] = '\0';
@@ -316,9 +339,11 @@ void processSubmittedPin() {
 //  Update functions (called every loop)
 // ─────────────────────────────────────────────
 
-// Generic debounced tap handler for digit buttons (0 and 1).
-// Returns true on the falling edge (button released after a clean tap).
+// Debounced tap detector. Returns true once on button release after a clean tap.
+// Ignores input while the door is not fully closed.
 bool readTap(uint8_t pin, ButtonState& state) {
+  if (currentDoorState != DoorState::CLOSED) return false;
+
   bool isPressed = (digitalRead(pin) == LOW);
 
   if (isPressed && !state.wasPressed) {
@@ -329,7 +354,7 @@ bool readTap(uint8_t pin, ButtonState& state) {
     }
   } else if (!isPressed && state.wasPressed) {
     state.wasPressed = false;
-    return true; // tap detected on release
+    return true;
   }
 
   return false;
@@ -395,6 +420,17 @@ void updateAutoClose() {
   }
 }
 
+// Polls the backend every STATE_POLL_INTERVAL_MS while the door is closed.
+// Triggers a local open sequence if the backend reports the door as open,
+// meaning it was opened remotely via the web app.
+void updateStatePoll() {
+  if (currentDoorState != DoorState::CLOSED) return;
+  if (millis() - lastStatePollMs < STATE_POLL_INTERVAL_MS) return;
+
+  lastStatePollMs = millis();
+  fetchDoorStateFromApi();
+}
+
 void updateLcdMessage() {
   if (!lcdTemporaryMessageActive) return;
   if (millis() - lcdMessageStartMs >= LCD_MESSAGE_DURATION_MS) {
@@ -416,8 +452,8 @@ void updateLcdMessage() {
 void setup() {
   Serial.begin(9600);
 
-  pinMode(BUTTON_0_PIN,    INPUT_PULLUP);
-  pinMode(BUTTON_1_PIN,    INPUT_PULLUP);
+  pinMode(BUTTON_0_PIN,     INPUT_PULLUP);
+  pinMode(BUTTON_1_PIN,     INPUT_PULLUP);
   pinMode(BUTTON_ENTER_PIN, INPUT_PULLUP);
 
   pinMode(MOTOR_IN1_PIN, OUTPUT);
@@ -442,5 +478,6 @@ void loop() {
   updateEnterButton();
   updateMotor();
   updateAutoClose();
+  updateStatePoll();
   updateLcdMessage();
 }
