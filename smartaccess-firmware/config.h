@@ -34,8 +34,8 @@
 #define BUTTON_1_PIN     D3   // GPIO0  — digit '1'
 #define BUTTON_ENTER_PIN D4   // GPIO2  — tap: submit | long-press: clear
 
-#define MOTOR_IN1_PIN    D6   // GPIO12 — ULN2003A IN1 (forward = open)
-#define MOTOR_IN2_PIN    D7   // GPIO13 — ULN2003A IN2 (reverse = close)
+#define MOTOR_IN1_PIN    D6   // GPIO12 — ULN2003A IN1 (open)
+#define MOTOR_IN2_PIN    D7   // GPIO13 — ULN2003A IN2 (unused, kept for wiring symmetry)
 
 // ─────────────────────────────────────────────
 //  I2C LCD
@@ -47,15 +47,13 @@
 // ─────────────────────────────────────────────
 //  Timing constants (milliseconds)
 // ─────────────────────────────────────────────
-#define BUTTON_DEBOUNCE_MS       50
-#define ENTER_LONG_PRESS_MS      1500    // Hold ENTER this long to clear input buffer
-#define MOTOR_OPEN_DURATION_MS   2000    // How long motor runs to eject tray (open)
-#define MOTOR_CLOSE_DURATION_MS  2000    // How long motor runs to retract tray (close)
-#define DOOR_AUTO_CLOSE_DELAY_MS 5000    // Delay before auto-close after successful open
-#define WIFI_CONNECT_TIMEOUT_MS  10000   // Max time to wait for WiFi on boot
-#define API_TIMEOUT_MS           8000    // Max time to wait for any API response
-#define LCD_MESSAGE_DURATION_MS  2000    // How long status messages stay on screen
-#define STATE_POLL_INTERVAL_MS   5000    // How often to poll backend for door state
+#define BUTTON_DEBOUNCE_MS      50
+#define ENTER_LONG_PRESS_MS     1500    // Hold ENTER this long to clear input buffer
+#define MOTOR_OPEN_DURATION_MS  2000    // How long motor runs to eject tray
+#define WIFI_CONNECT_TIMEOUT_MS 10000   // Max time to wait for WiFi on boot
+#define API_TIMEOUT_MS          8000    // Max time to wait for any API response
+#define LCD_MESSAGE_DURATION_MS 2000    // How long status messages stay on screen
+#define STATE_POLL_INTERVAL_MS  5000    // How often to poll backend for door state
 
 // ─────────────────────────────────────────────
 //  PIN input constraints

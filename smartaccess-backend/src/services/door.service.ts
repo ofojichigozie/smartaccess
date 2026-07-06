@@ -19,11 +19,6 @@ export const verifyPinAndOpenDoor = async (params: {
     throw new AppError("PIN must be exactly 6 numeric digits", 400);
   }
 
-  const current = doorState.getState();
-  if (current.isOpen) {
-    throw new AppError("Door is already open", 409);
-  }
-
   const activePin = await Pin.findOne().sort({ updatedAt: -1 });
   if (!activePin) {
     throw new AppError("No PIN configured on system", 500);

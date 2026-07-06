@@ -13,14 +13,12 @@
  *   1. User presses [0] / [1] to build a 6-digit PIN.
  *   2. Tap [ENTER] to submit. Long-press [ENTER] to clear and start over.
  *   3. PIN verified against backend API (online) or OFFLINE_PIN (no WiFi).
- *   4. On success: motor ejects DVD tray (door opens).
- *   5. After DOOR_AUTO_CLOSE_DELAY_MS: motor retracts tray (door closes)
- *      and backend is notified.
+ *   4. On success: motor ejects DVD tray. Once motor finishes, system returns
+ *      to idle and backend is notified the door is closed. The tray stays
+ *      physically open — the user closes it manually when done.
  *
- * While the door is closed, the firmware polls the backend every
- * STATE_POLL_INTERVAL_MS to detect opens triggered from the web app.
- *
- * Closing is fully automatic — no PIN required.
+ * While idle, the firmware polls the backend every STATE_POLL_INTERVAL_MS
+ * to detect opens triggered remotely from the web app.
  */
 
 #include <Arduino.h>
@@ -35,7 +33,7 @@
 // ─────────────────────────────────────────────
 //  Door state
 // ─────────────────────────────────────────────
-enum class DoorState { CLOSED, OPEN, CLOSING };
+enum class DoorState { CLOSED, OPENING };
 DoorState currentDoorState = DoorState::CLOSED;
 
 // ─────────────────────────────────────────────
@@ -62,14 +60,10 @@ bool enterLongPressHandled   = false;
 // ─────────────────────────────────────────────
 bool motorIsRunning          = false;
 unsigned long motorStartedMs = 0;
-bool motorIsClosing          = false;
 
 // ─────────────────────────────────────────────
 //  Timers
 // ─────────────────────────────────────────────
-bool autoClosePending           = false;
-unsigned long autoCloseStartMs  = 0;
-
 bool lcdTemporaryMessageActive  = false;
 unsigned long lcdMessageStartMs = 0;
 
@@ -130,15 +124,6 @@ void motorRunOpen() {
   digitalWrite(MOTOR_IN1_PIN, HIGH);
   digitalWrite(MOTOR_IN2_PIN, LOW);
   motorIsRunning = true;
-  motorIsClosing = false;
-  motorStartedMs = millis();
-}
-
-void motorRunClose() {
-  digitalWrite(MOTOR_IN1_PIN, LOW);
-  digitalWrite(MOTOR_IN2_PIN, HIGH);
-  motorIsRunning = true;
-  motorIsClosing = true;
   motorStartedMs = millis();
 }
 
@@ -209,6 +194,9 @@ ApiResult sendOpenRequestToApi(const char* pin) {
   return ApiResult::ERROR;
 }
 
+// Tells the backend the door is logically closed so state stays consistent.
+// Called after the motor finishes running — the tray is physically open
+// but the system is ready for the next PIN entry.
 void notifyApiDoorClosed() {
   if (!isWifiConnected()) return;
   String endpoint = String("https://") + API_BASE_URL + "/api/door/hardware/closed";
@@ -216,8 +204,8 @@ void notifyApiDoorClosed() {
 }
 
 // Polls the backend for current door state.
-// If the backend reports the door is open but firmware thinks it is closed,
-// a remote open (e.g. from the web app) has occurred — trigger the open sequence.
+// If the backend reports open while firmware is idle, a remote open
+// from the web app has occurred — run the motor.
 void fetchDoorStateFromApi() {
   if (!isWifiConnected()) return;
 
@@ -267,21 +255,12 @@ void appendDigitToPin(char digit) {
 }
 
 // ─────────────────────────────────────────────
-//  Door sequences
+//  Door open sequence
 // ─────────────────────────────────────────────
 void triggerDoorOpen() {
-  currentDoorState = DoorState::OPEN;
-  autoClosePending = true;
-  autoCloseStartMs = millis();
+  currentDoorState = DoorState::OPENING;
   motorRunOpen();
   lcdPrint("Access Granted", "Door Opening...", true);
-}
-
-void triggerDoorClose() {
-  currentDoorState = DoorState::CLOSING;
-  autoClosePending = false;
-  motorRunClose();
-  lcdPrint("Closing door...", "", true);
 }
 
 // ─────────────────────────────────────────────
@@ -289,7 +268,7 @@ void triggerDoorClose() {
 // ─────────────────────────────────────────────
 void processSubmittedPin() {
   if (currentDoorState != DoorState::CLOSED) {
-    lcdPrint("Door is open", "Please wait...", true);
+    lcdPrint("Please wait...", "", true);
     clearPinBuffer();
     return;
   }
@@ -340,7 +319,7 @@ void processSubmittedPin() {
 // ─────────────────────────────────────────────
 
 // Debounced tap detector. Returns true once on button release after a clean tap.
-// Ignores input while the door is not fully closed.
+// Ignores input while the motor is running.
 bool readTap(uint8_t pin, ButtonState& state) {
   if (currentDoorState != DoorState::CLOSED) return false;
 
@@ -398,29 +377,20 @@ void updateEnterButton() {
   }
 }
 
+// Once the motor finishes running, return system to idle and notify
+// the backend so door state is consistent for the next poll/request.
 void updateMotor() {
   if (!motorIsRunning) return;
 
-  unsigned long runDuration = motorIsClosing ? MOTOR_CLOSE_DURATION_MS : MOTOR_OPEN_DURATION_MS;
-
-  if (millis() - motorStartedMs >= runDuration) {
+  if (millis() - motorStartedMs >= MOTOR_OPEN_DURATION_MS) {
     motorStop();
-
-    if (motorIsClosing) {
-      currentDoorState = DoorState::CLOSED;
-      notifyApiDoorClosed();
-      lcdShowIdleScreen();
-    }
+    currentDoorState = DoorState::CLOSED;
+    notifyApiDoorClosed();
+    lcdShowIdleScreen();
   }
 }
 
-void updateAutoClose() {
-  if (autoClosePending && millis() - autoCloseStartMs >= DOOR_AUTO_CLOSE_DELAY_MS) {
-    triggerDoorClose();
-  }
-}
-
-// Polls the backend every STATE_POLL_INTERVAL_MS while the door is closed.
+// Polls the backend every STATE_POLL_INTERVAL_MS while idle.
 // Triggers a local open sequence if the backend reports the door as open,
 // meaning it was opened remotely via the web app.
 void updateStatePoll() {
@@ -477,7 +447,6 @@ void loop() {
   updateDigitButtons();
   updateEnterButton();
   updateMotor();
-  updateAutoClose();
   updateStatePoll();
   updateLcdMessage();
 }
